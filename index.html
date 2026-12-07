@@ -96,7 +96,6 @@ button:disabled {
 </head>
 
 <body>
-
 <div class="container">
 
   <h2>🤖 My Robot AI</h2>
@@ -116,13 +115,8 @@ button:disabled {
 
   <div id="status">Disconnected</div>
 
-  <button id="startBtn" onclick="startLive()">
-    START LIVE AI
-  </button>
-
-  <button id="stopBtn" class="stop" onclick="stopLive()" disabled>
-    STOP
-  </button>
+  <button id="startBtn">START LIVE AI</button>
+  <button id="stopBtn" class="stop" disabled>STOP</button>
 
   <div id="chat"></div>
 
@@ -132,18 +126,21 @@ button:disabled {
     placeholder="Type a message..."
   >
 
-  <button id="sendBtn" onclick="sendText()" disabled>
-    SEND MESSAGE
-  </button>
+  <button id="sendBtn" disabled>SEND MESSAGE</button>
 
   <p class="small">
-    Allow microphone access when asked. Keep this page open while talking.
+    Allow microphone access. Keep this page open while talking.
   </p>
 
 </div>
 
 <script>
-const MODEL = "gemini-3.8-live";
+"use strict";
+
+// Current model shown in Google's Live WebSocket guide.
+const MODEL = "gemini-4-live";
+
+const $ = id => document.getElementById(id);
 
 let socket = null;
 let audioContext = null;
@@ -153,37 +150,35 @@ let processor = null;
 let muteGain = null;
 
 let connected = false;
-let nextPlayTime = 0;
-let activeSources = [];
+let manuallyStopped = false;
 let setupTimer = null;
 
-const statusBox = document.getElementById("status");
-const startBtn = document.getElementById("startBtn");
-const stopBtn = document.getElementById("stopBtn");
-const sendBtn = document.getElementById("sendBtn");
-const chat = document.getElementById("chat");
+let nextPlayTime = 0;
+let activeSources = [];
 
 function setStatus(message) {
-  statusBox.textContent = message;
+  $("status").textContent = message;
 }
 
 function addMessage(type, message) {
+  if (!message) return;
+
   const div = document.createElement("div");
   div.className = "message " + type;
   div.textContent =
     (type === "user" ? "You: " : "Robot: ") + message;
 
-  chat.appendChild(div);
-  chat.scrollTop = chat.scrollHeight;
+  $("chat").appendChild(div);
+  $("chat").scrollTop = $("chat").scrollHeight;
 }
 
 function encodeBase64(bytes) {
   let binary = "";
-  const size = 8192;
+  const chunkSize = 8192;
 
-  for (let i = 0; i < bytes.length; i += size) {
+  for (let i = 0; i < bytes.length; i += chunkSize) {
     binary += String.fromCharCode(
-      ...bytes.subarray(i, i + size)
+      ...bytes.subarray(i, i + chunkSize)
     );
   }
 
@@ -201,7 +196,7 @@ function decodeBase64(base64) {
   return bytes;
 }
 
-// Resample microphone audio to 16 kHz PCM16.
+// Convert browser microphone audio to 16 kHz PCM16.
 function resampleTo16k(input, inputRate) {
   const outputLength = Math.floor(
     input.length * 16000 / inputRate
@@ -228,6 +223,28 @@ function resampleTo16k(input, inputRate) {
   return output;
 }
 
+function sendAudio(samples) {
+  if (
+    !connected ||
+    !socket ||
+    socket.readyState !== WebSocket.OPEN
+  ) return;
+
+  const pcm = resampleTo16k(
+    samples,
+    audioContext.sampleRate
+  );
+
+  socket.send(JSON.stringify({
+    realtimeInput: {
+      audio: {
+        mimeType: "audio/pcm;rate=16000",
+        data: encodeBase64(new Uint8Array(pcm.buffer))
+      }
+    }
+  }));
+}
+
 function startMicrophone() {
   micSource = audioContext.createMediaStreamSource(micStream);
 
@@ -238,30 +255,11 @@ function startMicrophone() {
   muteGain = audioContext.createGain();
   muteGain.gain.value = 0;
 
-  processor.onaudioprocess = function(event) {
-    if (
-      !connected ||
-      !socket ||
-      socket.readyState !== WebSocket.OPEN
-    ) return;
+  processor.onaudioprocess = event => {
+    if (!connected) return;
 
-    const input = event.inputBuffer.getChannelData(0);
-
-    const pcm = resampleTo16k(
-      input,
-      audioContext.sampleRate
-    );
-
-    socket.send(JSON.stringify({
-      realtimeInput: {
-        audio: {
-          mimeType: "audio/pcm;rate=16000",
-          data: encodeBase64(
-            new Uint8Array(pcm.buffer)
-          )
-        }
-      }
-    }));
+    const samples = event.inputBuffer.getChannelData(0);
+    sendAudio(samples);
   };
 
   micSource.connect(processor);
@@ -271,7 +269,9 @@ function startMicrophone() {
 
 function stopPlayback() {
   activeSources.forEach(source => {
-    try { source.stop(); } catch (e) {}
+    try {
+      source.stop();
+    } catch (e) {}
   });
 
   activeSources = [];
@@ -281,17 +281,18 @@ function stopPlayback() {
 function playAudio(base64, mimeType) {
   if (!audioContext) return;
 
-  const rateMatch = (mimeType || "").match(/rate=(\d+)/);
-  const sampleRate = rateMatch
-    ? Number(rateMatch[1])
-    : 24000;
+  const match = (mimeType || "").match(/rate=(\d+)/);
+  const sampleRate = match ? Number(match[1]) : 24000;
 
   const bytes = decodeBase64(base64);
+
+  // Ensure an even number of bytes for PCM16.
+  const usableLength = bytes.length - (bytes.length % 2);
 
   const pcm = new Int16Array(
     bytes.buffer,
     bytes.byteOffset,
-    Math.floor(bytes.byteLength / 2)
+    usableLength / 2
   );
 
   const floatData = new Float32Array(pcm.length);
@@ -318,8 +319,8 @@ function playAudio(base64, mimeType) {
   );
 
   source.start(startAt);
-
   nextPlayTime = startAt + buffer.duration;
+
   activeSources.push(source);
 
   source.onended = () => {
@@ -335,14 +336,14 @@ function handleMessage(event) {
   try {
     data = JSON.parse(event.data);
   } catch (error) {
-    console.error("Invalid server message", event.data);
+    console.error("Could not parse server message:", error);
     return;
   }
 
-  console.log("Gemini message:", data);
+  console.log("Gemini:", data);
 
   if (data.error) {
-    setStatus("Gemini error: " + data.error.message);
+    setStatus("API error: " + data.error.message);
     return;
   }
 
@@ -350,25 +351,31 @@ function handleMessage(event) {
     clearTimeout(setupTimer);
 
     connected = true;
-
     startMicrophone();
 
-    startBtn.disabled = true;
-    stopBtn.disabled = false;
-    sendBtn.disabled = false;
+    $("startBtn").disabled = true;
+    $("stopBtn").disabled = false;
+    $("sendBtn").disabled = false;
 
     setStatus("🟢 Connected! Speak now.");
     return;
   }
 
-  const content = data.serverContent;
+  // Transcriptions can also arrive outside serverContent.
+  if (data.inputTranscription?.text) {
+    addMessage("user", data.inputTranscription.text);
+  }
 
+  if (data.outputTranscription?.text) {
+    addMessage("ai", data.outputTranscription.text);
+  }
+
+  const content = data.serverContent;
   if (!content) return;
 
-  // Gemini detected that the user interrupted.
   if (content.interrupted) {
     stopPlayback();
-    setStatus("🟢 Interrupted. Listening to you...");
+    setStatus("🟢 You interrupted. Listening...");
   }
 
   if (content.inputTranscription?.text) {
@@ -394,170 +401,6 @@ function handleMessage(event) {
     setStatus("🟢 Listening...");
   }
 }
-
-async function startLive() {
-  const apiKey = document
-    .getElementById("apiKey")
-    .value.trim();
-
-  const language = document
-    .getElementById("language")
-    .value;
-
-  if (!apiKey) {
-    alert("Enter your Gemini API key first.");
-    return;
-  }
-
-  if (!navigator.mediaDevices?.getUserMedia) {
-    setStatus("Microphone unavailable. Open the HTTPS website.");
-    return;
-  }
-
-  startBtn.disabled = true;
-  setStatus("Requesting microphone permission...");
-
-  try {
-    micStream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true
-      }
-    });
-
-    audioContext = new (
-      window.AudioContext ||
-      window.webkitAudioContext
-    )();
-
-    await audioContext.resume();
-
-    setStatus("Connecting to Gemini Live...");
-
-    const url =
-      "wss://generativelanguage.googleapis.com/ws/" +
-      "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent" +
-      "?key=" + encodeURIComponent(apiKey);
-
-    socket = new WebSocket(url);
-
-    socket.onopen = () => {
-      setStatus("Sending Live setup...");
-
-      const setup = {
-        setup: {
-          model: "models/" + MODEL,
-
-          responseModalities: ["AUDIO"],
-
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName: "Charon"
-              }
-            }
-          },
-
-          systemInstruction: {
-            parts: [{
-              text:
-                "You are a friendly human-like robot assistant. " +
-                "Speak naturally and keep answers short. " +
-                "Speak in " + language + ". " +
-                "Understand Hindi and English. " +
-                "Reply in the language the user uses. " +
-                "Do not give long lectures unless asked."
-            }]
-          },
-
-          inputAudioTranscription: {},
-          outputAudioTranscription: {}
-        }
-      };
-
-      socket.send(JSON.stringify(setup));
-
-      setupTimer = setTimeout(() => {
-        if (!connected) {
-          setStatus(
-            "Setup timed out. Check model access, API key and quota."
-          );
-        }
-      }, 15000);
-    };
-
-    socket.onmessage = handleMessage;
-
-    socket.onerror = () => {
-      setStatus("WebSocket error. Check connection and API access.");
-    };
-
-    socket.onclose = (event) => {
-      clearTimeout(setupTimer);
-
-      connected = false;
-      cleanupAudio();
-
-      startBtn.disabled = false;
-      stopBtn.disabled = true;
-      sendBtn.disabled = true;
-
-      setStatus(
-        "Disconnected | Code: " +
-        event.code +
-        " | Reason: " +
-        (event.reason || "No reason provided")
-      );
-    };
-
-  } catch (error) {
-    clearTimeout(setupTimer);
-
-    cleanupAudio();
-
-    startBtn.disabled = false;
-    stopBtn.disabled = true;
-    sendBtn.disabled = true;
-
-    setStatus("Error: " + error.message);
-    console.error(error);
-  }
-}
-
-function sendText() {
-  const input = document.getElementById("textInput");
-  const message = input.value.trim();
-
-  if (
-    !message ||
-    !socket ||
-    socket.readyState !== WebSocket.OPEN ||
-    !connected
-  ) return;
-
-  addMessage("user", message);
-
-  socket.send(JSON.stringify({
-    clientContent: {
-      turns: [{
-        role: "user",
-        parts: [{ text: message }]
-      }],
-      turnComplete: true
-    }
-  }));
-
-  input.value = "";
-}
-
-document.getElementById("textInput").addEventListener(
-  "keydown",
-  event => {
-    if (event.key === "Enter") sendText();
-  }
-);
 
 function cleanupAudio() {
   connected = false;
@@ -590,10 +433,164 @@ function cleanupAudio() {
   }
 }
 
-function stopLive() {
-  clearTimeout(setupTimer);
+async function startLive() {
+  const apiKey = $("apiKey").value.trim();
+  const language = $("language").value;
 
-  connected = false;
+  if (!apiKey) {
+    alert("Please enter your Gemini API key.");
+    return;
+  }
+
+  if (!navigator.mediaDevices?.getUserMedia) {
+    setStatus("Microphone unavailable. Open the HTTPS website.");
+    return;
+  }
+
+  manuallyStopped = false;
+  $("startBtn").disabled = true;
+  setStatus("Requesting microphone permission...");
+
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true
+      }
+    });
+
+    audioContext = new (
+      window.AudioContext || window.webkitAudioContext
+    )();
+
+    await audioContext.resume();
+
+    setStatus("Connecting to Gemini Live...");
+
+    const endpoint =
+      "wss://generativelanguage.googleapis.com/ws/" +
+      "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent" +
+      "?key=" + encodeURIComponent(apiKey);
+
+    socket = new WebSocket(endpoint);
+
+    socket.onopen = () => {
+      setStatus("Sending Live setup...");
+
+      const setupMessage = {
+        setup: {
+          model: "models/" + MODEL,
+
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: {
+                  voiceName: "Charon"
+                }
+              }
+            }
+          },
+
+          systemInstruction: {
+            parts: [{
+              text:
+                "You are a friendly human-like robot assistant. " +
+                "Talk naturally and keep answers concise. " +
+                "Speak in " + language + ". " +
+                "Understand both Hindi and English. " +
+                "Reply in the language the user uses. " +
+                "Do not give long lectures unless asked."
+            }]
+          },
+
+          realtimeInputConfig: {
+            automaticActivityDetection: {
+              disabled: false
+            },
+            activityHandling: "START_OF_ACTIVITY_INTERRUPTS"
+          },
+
+          inputAudioTranscription: {},
+          outputAudioTranscription: {}
+        }
+      };
+
+      socket.send(JSON.stringify(setupMessage));
+
+      setupTimer = setTimeout(() => {
+        if (!connected) {
+          setStatus(
+            "Setup timed out. Check model access, key and API quota."
+          );
+        }
+      }, 20000);
+    };
+
+    socket.onmessage = handleMessage;
+
+    socket.onerror = error => {
+      console.error("WebSocket error:", error);
+      setStatus("WebSocket error. Check API key and model access.");
+    };
+
+    socket.onclose = event => {
+      clearTimeout(setupTimer);
+
+      cleanupAudio();
+
+      $("startBtn").disabled = false;
+      $("stopBtn").disabled = true;
+      $("sendBtn").disabled = true;
+
+      if (!manuallyStopped) {
+        setStatus(
+          "Disconnected | Code: " + event.code +
+          " | " + (event.reason || "No reason supplied")
+        );
+      }
+    };
+
+  } catch (error) {
+    clearTimeout(setupTimer);
+    cleanupAudio();
+
+    $("startBtn").disabled = false;
+    $("stopBtn").disabled = true;
+    $("sendBtn").disabled = true;
+
+    setStatus("Error: " + error.message);
+    console.error(error);
+  }
+}
+
+function sendText() {
+  const input = $("textInput");
+  const message = input.value.trim();
+
+  if (
+    !message ||
+    !connected ||
+    !socket ||
+    socket.readyState !== WebSocket.OPEN
+  ) return;
+
+  addMessage("user", message);
+
+  socket.send(JSON.stringify({
+    realtimeInput: {
+      text: message
+    }
+  }));
+
+  input.value = "";
+}
+
+function stopLive() {
+  manuallyStopped = true;
+  clearTimeout(setupTimer);
 
   const oldSocket = socket;
   socket = null;
@@ -604,12 +601,20 @@ function stopLive() {
     oldSocket.close();
   }
 
-  startBtn.disabled = false;
-  stopBtn.disabled = true;
-  sendBtn.disabled = true;
+  $("startBtn").disabled = false;
+  $("stopBtn").disabled = true;
+  $("sendBtn").disabled = true;
 
   setStatus("Stopped.");
 }
+
+$("startBtn").addEventListener("click", startLive);
+$("stopBtn").addEventListener("click", stopLive);
+$("sendBtn").addEventListener("click", sendText);
+
+$("textInput").addEventListener("keydown", event => {
+  if (event.key === "Enter") sendText();
+});
 </script>
 
 </body>
